@@ -1,6 +1,6 @@
 # Country Mute for X
 
-Country Mute uses X's **Account based in** value to tag authors and hide or blur posts on the home timeline, in replies, and in search. Pick countries or regions in the popup, then choose Hide or Blur for all picks. Click **Show post** to reveal a blurred post. Country Mute protects your own account, accounts you follow, and handles on the Never hide list.
+Country Mute uses X's **Account based in** value to tag authors and hide or blur posts on the home timeline, in replies, and in search. Pick countries or regions in the popup, then choose Hide or Blur for all picks. Click **Show post** to reveal a blurred post. Country Mute never hides or mutes your own account, an account X says you follow, or a handle on the Never hide list.
 
 ## Install in Chrome or Brave
 
@@ -11,9 +11,9 @@ Country Mute uses X's **Account based in** value to tag authors and hide or blur
 
 ## Phone filtering
 
-**Also mute on X** is off by default. When enabled, Country Mute checks whether an account is already muted and adds eligible mutes to your X account, one at a time. The phone app only receives mutes for matching accounts already seen on the web. Keep a signed-in X tab open while queued work runs.
+**Also mute on X** is off by default. When enabled, Country Mute asks X about each matching account right before muting it, and mutes only an account you do not follow and have not muted. It adds mutes one at a time, at most one every 30 seconds and 60 an hour. The phone app only receives mutes for matching accounts already seen on the web. Keep a signed-in X tab at x.com open while queued work runs.
 
-**Undo all mutes** turns off automatic muting and reverses recorded mutes for the signed-in account. Keep a signed-in X tab open until undo completes. If undo cannot reverse a mute, the record stays available for another attempt. Manual mutes stay on X.
+**Undo all mutes** turns off automatic muting and reverses recorded mutes for the signed-in account. Keep a signed-in X tab open until undo completes. If undo cannot reverse a mute, the record stays available for another attempt. Mutes you made by hand stay on X, except an account Country Mute also muted (see Limits).
 
 ## Permissions
 
@@ -22,13 +22,15 @@ Country Mute uses X's **Account based in** value to tag authors and hide or blur
 | Storage | Saves settings, cached locations, rate-limit timing, and undo records in this browser. |
 | X and Twitter site access | Finds authors, displays tags, filters posts, and uses the session in the open X tab. |
 
-Country Mute has no servers, analytics, or tracking. The X tab reads public X web modules to discover its account queries. The popup status line shows why Country Mute paused and when it resumes. Refresh open X tabs after updating the unpacked extension.
+Country Mute has no servers, analytics, or tracking. The X tab reads public X web modules to discover its account queries. The popup status line shows every pause and when it resumes. Refresh open X tabs after updating the unpacked extension.
 
 **Limits**
 
 - X can change its web API or omit an account's location or identity.
-- An account stays visible, and is never muted, until X's own responses show that you do not follow it and have not muted it.
-- Country Mute learns your follows and mutes from X's responses and from follows and mutes you make in the open tab. A mute made on another device is seen only when X sends fresh data for that account.
-- After a rate limit, a locked or restricted account, or a rejected session, Country Mute pauses the affected work and retries later, never charging the account that was being checked.
+- Hiding or blurring needs a match with a picked place and the signed-in account's completed following list. Country Mute starts a refresh after 15 minutes when the feed is open. After 30 minutes from the start of the last completed list, posts become visible until a fresh list is ready.
+- Muting is decided by a fresh lookup, not by that list. Right before each mute, one X lookup must show the same account, not followed, not muted. Any other answer or error skips the mute.
+- Undo unmutes every account Country Mute recorded. If you muted one of those accounts again by hand after Country Mute did, Undo still unmutes it.
+- Lookups and mutes run from x.com tabs only. A twitter.com tab filters from saved locations and sends no requests.
+- Rate limits pause only the affected work until X's reset time. A rejected or locked session stops that account's work with a growing wait. An account that fails three times in 24 hours is skipped for 24 hours, for mutes and Undo alike.
 - X's region labels and the region list are unverified. A country pick matches that country. A region pick also covers its listed countries.
 - Phone filtering covers matching accounts seen on the web while automatic muting is on.

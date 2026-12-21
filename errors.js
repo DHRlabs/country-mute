@@ -1,115 +1,146 @@
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
 const SESSION_CODES = new Set([32, 64, 89, 215, 261, 326]);
-const LOCKED_CODES = new Set([64, 261, 326]);
 const TARGET_CODES = new Set([34, 50, 63]);
 const RATE_WAIT = 15 * MINUTE;
 const STRIKE_LIMIT = 3;
-const STRIKE_ROWS = 500;
 const BACKOFF = {
   transient: [MINUTE, 30 * MINUTE],
   session: [15 * MINUTE, 6 * HOUR],
   discovery: [5 * MINUTE, 6 * HOUR]
 };
 
-function clock(time) {
-  return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(time);
-}
-
-// Every X call names one account, so an unknown failure counts against that account.
-function classify(result) {
+// One classifier for every X call and every X script fetch.
+function classify(result, scope) {
   const codes = result.errorCodes ?? [];
   const status = result.status ?? 0;
   if (result.networkError) return "transient";
   if (status === 429 || codes.includes(88)) return "rate";
-  if (codes.some(code => SESSION_CODES.has(code))) return "session";
-  if (codes.some(code => TARGET_CODES.has(code))) return "target";
-  if (status === 401) return "session";
-  if (status === 403 || status === 404) return "target";
   if (status >= 500) return "transient";
-  return "target";
+  if (codes.some(code => SESSION_CODES.has(code))) return "session";
+  if (codes.some(code => TARGET_CODES.has(code))) return scope === "account" ? "target" : "transient";
+  if (status === 401) return "session";
+  return scope === "account" ? "target" : "transient";
 }
 
-function setStatus(engine, until, text, now) {
-  if (!(engine.status?.until > now) || until >= engine.status.until) engine.status = { until, text };
+function backoff(held, kind, now) {
+  const step = held?.kind === kind ? held.step + 1 : 0;
+  const [base, cap] = BACKOFF[kind];
+  return { kind, step, until: now + Math.min(base * 2 ** step, cap) };
 }
 
-function holdUntil(engine, slot, reason, until) {
-  if (!(engine[slot]?.until >= until)) engine[slot] = { until, step: 0, reason };
+function sessionStopped(engine, viewerId, now) {
+  return engine.sessions[viewerId]?.until > now;
 }
 
-function holdBackoff(engine, slot, reason, now) {
-  const held = engine[slot];
-  if (held?.until > now) return held.until;
-  const step = held?.reason === reason ? held.step + 1 : 0;
-  const [base, cap] = BACKOFF[reason];
-  const until = now + Math.min(base * 2 ** step, cap);
-  engine[slot] = { until, step, reason };
-  return until;
+function strike(engine, viewerId, id, at, now = at) {
+  const key = viewerTargetKey(viewerId, id);
+  const row = engine.strikes[key] ?? { times: [] };
+  row.times = [...row.times, at].filter(time => time > now - 2 * DAY);
+  engine.strikes[key] = row;
 }
 
-function strike(engine, handle, now) {
-  const row = engine.strikes[handle] ?? { times: [], until: 0 };
-  row.times = [...row.times.filter(time => time > now - DAY), now];
-  if (row.times.length >= STRIKE_LIMIT) {
-    row.times = [];
-    row.until = now + DAY;
+function skipped(engine, viewerId, id, now) {
+  const row = engine.strikes[viewerTargetKey(viewerId, id)];
+  if (row?.until > now) return true;
+  const times = [...(row?.times ?? [])];
+  for (const pending of Object.values(engine.rejects)) {
+    if (pending.id === id) times.push(...(pending.times[viewerId] ?? []));
   }
-  engine.strikes[handle] = row;
+  times.sort((a, b) => a - b);
+  // A live skip can depend on strikes from the day before it started.
+  return times.some((time, index) => time > now - DAY && times[index - STRIKE_LIMIT + 1] > time - DAY);
 }
 
-function skipped(engine, handle, now) {
-  return engine.strikes[handle]?.until > now;
-}
-
-function pruneStrikes(engine, now) {
-  const rows = Object.entries(engine.strikes)
-    .filter(([, row]) => row.until > now || row.times.some(time => time > now - DAY));
-  engine.strikes = Object.fromEntries(rows.slice(-STRIKE_ROWS));
-}
-
-function failDiscovery(engine, status, now) {
-  const until = holdBackoff(engine, "lookup", "discovery", now);
-  const reason = status
-    ? "X rejected the account query (HTTP " + status + "). X may require a header from its own web client."
-    : "Country Mute could not find X's account query.";
-  setStatus(engine, until, reason + " Retrying at " + clock(until) + ".", now);
-}
-
-// Applies the error contract to one X result and returns its class.
-function settle(engine, operation, handle, result, now) {
-  const queue = operation === "about" ? "lookup" : "mute";
-  if (result.sessionChanged) return "skip";
-  if (result.waiting) {
-    if (result.waitingForX || result.bridgeUnavailable) {
-      const text = result.bridgeUnavailable ? "Waiting for the connection to the X tab."
-        : "Waiting for X's signed-in web requests.";
-      setStatus(engine, now + MINUTE, text, now);
+function pruneEngine(engine, now) {
+  let changed = false;
+  for (const [key, row] of Object.entries(engine.strikes)) {
+    const times = row.times.filter(time => time > now - 2 * DAY);
+    if (!(row.until > now) && !times.length) {
+      delete engine.strikes[key];
+      changed = true;
+    } else if (times.length !== row.times.length) {
+      row.times = times;
+      changed = true;
     }
-    return "wait";
   }
-  const kind = result.queryUnavailable ? "discovery" : result.ok ? "ok" : classify(result);
-  if (kind === "rate" || result.limited) {
-    holdUntil(engine, queue, "rate", result.resetAt > now ? result.resetAt : now + RATE_WAIT);
-    const until = engine[queue].until;
-    setStatus(engine, until, "Paused: X asked us to slow down, resumes " + clock(until), now);
+  for (const [key, until] of Object.entries(engine.checked)) {
+    if (!(until > now)) {
+      delete engine.checked[key];
+      changed = true;
+    }
+  }
+  for (const pending of Object.values(engine.rejects)) {
+    for (const [viewerId, attempts] of Object.entries(pending.times)) {
+      const times = attempts.filter(time => time > now - 2 * DAY);
+      if (times.length === attempts.length) continue;
+      if (times.length) pending.times[viewerId] = times;
+      else delete pending.times[viewerId];
+      changed = true;
+    }
+  }
+  const writeTimes = engine.writeTimes.filter(time => time > now - HOUR);
+  if (writeTimes.length !== engine.writeTimes.length) {
+    engine.writeTimes = writeTimes;
+    changed = true;
+  }
+  const checkTimes = engine.checkTimes.filter(time => time > now - HOUR);
+  if (checkTimes.length !== engine.checkTimes.length) {
+    engine.checkTimes = checkTimes;
+    changed = true;
+  }
+  return changed;
+}
+
+function settle(engine, queue, subject, result, now) {
+  if (result.skip) return "skip";
+  const kind = settleResult(engine, queue, subject, result, now);
+  if (!result.networkError && result.rateExhausted && result.resetAt > now &&
+      !(engine.holds[queue]?.until >= result.resetAt)) {
+    engine.holds[queue] = { kind: "rate", step: 0, until: result.resetAt };
+  }
+  return kind;
+}
+
+function settleResult(engine, queue, subject, result, now) {
+  const scope = result.script ? "non-account" : subject.scope;
+  const kind = result.invalid ?? (result.ok ? "ok" : result.queryUnavailable ? "discovery" :
+    result.script && result.rateExhausted ? "rate" : classify(result, scope));
+  const held = engine.holds[queue];
+  if (subject.about && result.ok && result.queryId && engine.rejects[result.queryId]) {
+    const pending = engine.rejects[result.queryId];
+    for (const [viewerId, times] of Object.entries(pending.times)) {
+      for (const at of times) strike(engine, viewerId, pending.id, at, now);
+    }
+    delete engine.rejects[result.queryId];
   }
   if (kind === "ok") {
-    if (!result.limited) engine[queue] = null;
-    if (queue === "mute") engine.session = null;
-  } else if (kind === "transient") {
-    const until = holdBackoff(engine, queue, "transient", now);
-    setStatus(engine, until, "X did not answer. Retrying at " + clock(until) + ".", now);
-  } else if (kind === "session") {
-    const until = holdBackoff(engine, "session", "session", now);
-    if (queue === "lookup") holdUntil(engine, "lookup", "session", until);
-    const locked = (result.errorCodes ?? []).some(code => LOCKED_CODES.has(code));
-    const text = locked ? "X locked or restricted this account." : "X rejected this session.";
-    setStatus(engine, until, text + " Paused until " + clock(until) + ".", now);
-  } else if (kind === "discovery") {
-    failDiscovery(engine, 0, now);
-  } else if (kind === "target" && handle) {
-    strike(engine, handle, now);
+    if (held?.kind !== "discovery" || subject.about) engine.holds[queue] = null;
+    if (queue === "write") delete engine.sessions[subject.viewerId];
+    return "ok";
   }
+  if (kind === "rate") {
+    const until = (result.script && result.rateExhausted) || result.resetAt > now ? result.resetAt : now + RATE_WAIT;
+    engine.holds[queue] = { kind, step: 0, until };
+    return "rate";
+  }
+  if (kind === "session") {
+    engine.sessions[subject.viewerId] = backoff(engine.sessions[subject.viewerId], kind, now);
+    return "session";
+  }
+  if (kind === "target") {
+    if (subject.about && result.queryId && (result.status === 400 || result.status === 404)) {
+      const pending = engine.rejects[result.queryId] ??= { id: subject.id, times: {} };
+      if (pending.id !== subject.id) {
+        delete engine.rejects[result.queryId];
+        if (!engine.rejectedQueries.includes(result.queryId)) engine.rejectedQueries.push(result.queryId);
+        engine.holds[queue] = backoff(held, "discovery", now);
+        return "discovery";
+      }
+      (pending.times[subject.viewerId] ??= []).push(now);
+      return "pending";
+    }
+    strike(engine, subject.viewerId, subject.id, now);
+    return "target";
+  }
+  engine.holds[queue] = backoff(held, kind, now);
   return kind;
 }

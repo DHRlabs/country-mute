@@ -111,22 +111,31 @@ function renderStatus() {
   $("[data-muted-count]").textContent = ledger.entries.length.toLocaleString("en-US");
   const now = Date.now();
   const undoing = ledger.undo?.active;
-  const status = engine.status?.until > now ? engine.status : null;
-  $("[data-queue-status]").textContent = status?.text ?? (engine.waiting ?? 0).toLocaleString("en-US") + " waiting";
+  const holds = activeHolds(engine, now);
+  const waiting = settings.enabled && engine.waitingUntil > now ? engine.waiting : 0;
+  const status = holds.length ? holdText(holds) : waiting.toLocaleString("en-US") + " waiting";
+  const rejected = settings.muteOnX && viewerId && engine.muteRejectedBy === viewerId;
+  $("[data-queue-status]").textContent = status + (rejected ? " X rejected a mute request." : "");
   undoButton.disabled = Boolean(undoing);
-  const failures = ledger.entries.filter(entry => entry.stuck).length;
-  const failed = failures ? " " + failures + " could not be unmuted." : "";
   const idleAt = (engine.lastPulseAt ?? 0) + UNDO_IDLE;
   if (undoing) {
     const hint = idleAt <= now ? " Open X to continue." : "";
-    undoResult.textContent = "Undo is running. " + (ledger.entries.length - failures) + " remaining." + failed + hint;
+    undoResult.textContent = "Undo is running. " + ledger.entries.length + " remaining." + hint;
   } else if (undoMessage) {
     undoResult.textContent = undoMessage;
-  } else if (ledger.undo || failures) {
-    undoResult.textContent = failures ? "Undo finished." + failed : "All recorded mutes were undone.";
+  } else if (ledger.undo) {
+    if (!ledger.entries.length) {
+      undoResult.textContent = "All recorded mutes were undone.";
+    } else {
+      undoResult.textContent = "Undo stopped with " + ledger.entries.length + " remaining. Run Undo again to retry.";
+    }
   } else undoResult.textContent = "";
   undoResult.hidden = !confirmBox.hidden || !undoResult.textContent;
-  const next = Math.min(status?.until ?? Infinity, undoing && idleAt > now ? idleAt : Infinity);
+  const next = Math.min(
+    ...holds.map(([, hold]) => hold.until),
+    waiting ? engine.waitingUntil : Infinity,
+    undoing && idleAt > now ? idleAt : Infinity
+  );
   if (Number.isFinite(next)) statusTimer = setTimeout(renderStatus, Math.min(next - now, 2_147_483_647));
 }
 
@@ -174,6 +183,7 @@ async function startPopup() {
       renderSetting(key);
     }
     if (changes.engine || changes[MUTES_KEY + viewerId]) updateStatus().catch(() => {});
+    else if (changes.enabled || changes.muteOnX) renderStatus();
   });
   await updateStatus();
   master.addEventListener("change", () => saveSetting("enabled", master.checked));

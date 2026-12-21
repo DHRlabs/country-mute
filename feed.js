@@ -1,24 +1,65 @@
 const PULSE_INTERVAL = 3_000;
 const POST_SELECTOR = 'article[data-testid="tweet"], [data-testid="UserCell"]';
 const POST_PATH = /^\/(?:([a-z0-9_]{1,15})\/status|i\/web\/status)\/(\d+)\/?$/i;
-const MAX_RELATIONSHIPS = 5_000;
+const MAX_USERS = 5_000;
 const MAX_CONNECTS = 20;
 const locations = new Map();
 const rendered = new Map();
-const relationships = new Map();
+const handleToId = new Map();
+const idToHandle = new Map();
+const invalidated = new Map();
 const requests = new Map();
-const skipped = new Map();
 let api;
 let connected = false;
+let authorized = false;
 let connects = 0;
 let connectTimer;
 let requestNumber = 0;
-let relationViewer;
 let settings = DEFAULT_SETTINGS;
 let activeViewer;
+let following = { viewerId: null };
+let followingTimer;
 let ledger = readLedger();
 let sentWork = false;
 let frame;
+
+// Keep invalidated bindings until older requests have finished.
+function learn({ seq, oldest, users: batch }) {
+  for (const { id, handle } of batch) {
+    const handleKey = "@" + handle;
+    const curHandle = handleToId.get(handle);
+    const curId = idToHandle.get(id);
+    if (seq <= (curHandle?.seq ?? invalidated.get(handleKey) ?? 0) ||
+        seq <= (curId?.seq ?? invalidated.get(id) ?? 0)) continue;
+    if (curHandle && curHandle.id !== id && idToHandle.get(curHandle.id)?.handle === handle) {
+      idToHandle.delete(curHandle.id);
+      invalidated.set(curHandle.id, seq);
+    }
+    if (curId && curId.handle !== handle && handleToId.get(curId.handle)?.id === id) {
+      handleToId.delete(curId.handle);
+      invalidated.set("@" + curId.handle, seq);
+    }
+    handleToId.delete(handle);
+    handleToId.set(handle, { id, seq });
+    idToHandle.set(id, { handle, seq });
+    invalidated.delete(handleKey);
+    invalidated.delete(id);
+    if (handleToId.size > MAX_USERS) {
+      const [oldHandle, old] = handleToId.entries().next().value;
+      handleToId.delete(oldHandle);
+      idToHandle.delete(old.id);
+      invalidated.set("@" + oldHandle, old.seq);
+      invalidated.set(old.id, old.seq);
+    }
+  }
+  for (const [key, retiredAt] of invalidated) if (retiredAt < oldest) invalidated.delete(key);
+  if (batch.length) scheduleScan();
+}
+
+function currentUserId(handle) {
+  const entry = handleToId.get(handle);
+  return entry && idToHandle.get(entry.id)?.handle === handle ? entry.id : undefined;
+}
 
 function connect() {
   clearTimeout(connectTimer);
@@ -33,19 +74,11 @@ function connect() {
       clearTimeout(connectTimer);
       document.removeEventListener("country-mute:ready", onReady);
     }
-    if (Array.isArray(data.relationships)) {
-      if (data.reset || relationViewer !== data.viewerId) relationships.clear();
-      relationViewer = data.viewerId;
-      for (const entry of data.relationships) {
-        relationships.delete(entry.userId);
-        relationships.set(entry.userId, entry);
-        const cached = locations.get(entry.handle);
-        if (cached?.userId && cached.userId !== entry.userId) chrome.storage.local.remove(COUNTRY_KEY + entry.handle);
-      }
-      if (relationships.size > MAX_RELATIONSHIPS) relationships.delete(relationships.keys().next().value);
-      scheduleScan();
-    }
-    requests.get(data.id)?.(data.result);
+    if (data.authorized) authorized = true;
+    if (Array.isArray(data.users)) learn(data);
+    const pending = requests.get(data.id);
+    if (data.trigger) pending?.prepare(data.trigger);
+    else pending?.finish(data.result);
   };
   window.postMessage("country-mute:connect", location.origin, [channel.port2]);
   connectTimer = setTimeout(connect, 500);
@@ -61,24 +94,74 @@ connect();
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.kind !== "x-operation" || sender.id !== chrome.runtime.id) return false;
-  if (!connected || message.operation !== "unmute" && !feedPath()) {
-    reply({ waiting: true, bridgeUnavailable: !connected });
+  if (!connected || Date.now() > message.deadline) {
+    reply(Number.isFinite(message.deadline) ? { skip: true } : { networkError: true });
     return false;
   }
   const id = ++requestNumber;
-  const timer = setTimeout(() => requests.get(id)?.({ networkError: true }), 18_000);
-  requests.set(id, result => {
+  const timer = setTimeout(() => finish({ networkError: true }), 18_000);
+  function finish(result) {
     clearTimeout(timer);
     requests.delete(id);
     reply(result);
+  }
+  const { consent, ...request } = message;
+  requests.set(id, {
+    finish,
+    async prepare(trigger) {
+      const { targetId, viewerId, handle, deadline, operation } = request;
+      const ledgerKey = MUTES_KEY + viewerId;
+      let state;
+      try {
+        state = await chrome.storage.local.get({ ...DEFAULT_SETTINGS, [COUNTRY_KEY + targetId]: null, [ledgerKey]: null });
+      } catch {
+        if (requests.has(id)) finish({ skip: true });
+        return;
+      }
+      if (!requests.has(id)) return;
+      const current = readLedger(state[ledgerKey]);
+      const recorded = current.entries.some(entry => entry.id === targetId);
+      const allowed = operation === "unmute" ? current.undo?.active && recorded :
+        operation === "mute" && consent && !recorded && !current.undo?.active &&
+        currentUserId(handle) === targetId && muteConsent(state, targetId, handle) === consent;
+      if (!allowed || signedInId() !== viewerId || Date.now() > deadline) return finish({ skip: true });
+      document.dispatchEvent(new Event(trigger));
+    }
   });
-  api.postMessage({ ...message, id });
+  api.postMessage({ ...request, id });
   return true;
 });
 
 function signedInId() {
   const value = document.cookie.match(/(?:^|;\s*)twid=(?:u%3D|u=)(\d+)(?:;|$)/i);
   return value && /(?:^|;\s*)ct0=[^;]+/.test(document.cookie) ? value[1] : null;
+}
+
+function setFollowing(viewerId, stored) {
+  if (signedInId() !== viewerId) return;
+  clearTimeout(followingTimer);
+  following = { viewerId };
+  const now = Date.now();
+  if (viewerId && Array.isArray(stored?.ids) && freshFollowing(stored, FOLLOWING_AGE, now)) {
+    following = { viewerId, ids: new Set(stored.ids), startedAt: stored.startedAt };
+    followingTimer = setTimeout(scheduleScan, stored.startedAt + FOLLOWING_AGE - now);
+  }
+  scheduleScan();
+}
+
+function syncViewerFollowing(viewerId) {
+  if (following.viewerId === viewerId) return;
+  setFollowing(viewerId);
+  if (!viewerId) return;
+  const pending = following;
+  const key = FOLLOWING_KEY + viewerId;
+  chrome.storage.local.get(key).then(values => {
+    if (following === pending) setFollowing(viewerId, values[key]);
+  }).catch(() => {});
+}
+
+function followingIds(viewerId, age = FOLLOWING_AGE) {
+  return viewerId && following.viewerId === viewerId && freshFollowing(following, age) ? following.ids : null;
 }
 
 function feedPath() {
@@ -166,13 +249,9 @@ function addPost(post, author) {
   return state;
 }
 
-function relation(handle, userId, id) {
-  const entry = id === relationViewer ? relationships.get(userId) : undefined;
-  return entry && (!entry.handle || entry.handle === handle) ? entry : undefined;
-}
-
 function applyPost(state, id) {
-  const entry = locations.get(state.handle);
+  const userId = currentUserId(state.handle);
+  const entry = userId && locations.get(userId);
   const tag = settings.enabled && freshCountry(entry) && entry.country;
   if (tag) {
     if (state.badge.textContent !== tag) state.badge.textContent = tag;
@@ -181,17 +260,17 @@ function applyPost(state, id) {
     state.badge.remove();
   }
 
-  const matched = Boolean(tag && id && entry.userId !== id && relation(state.handle, entry.userId, id)?.following === false &&
+  const followed = followingIds(id);
+  const matched = Boolean(tag && followed && userId !== id && !followed.has(userId) &&
     !isExempt(settings, state.handle) && matchesPlace(tag, settings.picks));
   state.post.classList.toggle("country-mute-hidden", matched && settings.mode === "hide");
   setBlur(state, matched && settings.mode === "blur" && !state.revealed);
 }
 
-async function loadLocations(handles) {
-  const keys = handles.map(handle => COUNTRY_KEY + handle);
-  const entries = await chrome.storage.local.get(keys);
-  for (const handle of handles) {
-    if (locations.get(handle) === null) locations.set(handle, entries[COUNTRY_KEY + handle] ?? null);
+async function loadLocations(ids) {
+  const entries = await chrome.storage.local.get(ids.map(id => COUNTRY_KEY + id));
+  for (const id of ids) {
+    if (locations.get(id) === null) locations.set(id, entries[COUNTRY_KEY + id] ?? null);
   }
   scheduleScan();
 }
@@ -199,18 +278,22 @@ async function loadLocations(handles) {
 function scan() {
   frame = undefined;
   const live = new Set();
-  const handles = new Set();
+  const ids = new Set();
   const missing = [];
   const id = signedInId();
+  syncViewerFollowing(id);
   if (settings.enabled && feedPath()) {
     for (const post of document.querySelectorAll(POST_SELECTOR)) {
       const author = authorFor(post);
       if (!author) continue;
       live.add(post);
-      handles.add(author.handle);
-      if (!locations.has(author.handle)) {
-        locations.set(author.handle, null);
-        missing.push(author.handle);
+      const userId = currentUserId(author.handle);
+      if (userId) {
+        ids.add(userId);
+        if (!locations.has(userId)) {
+          locations.set(userId, null);
+          missing.push(userId);
+        }
       }
       let state = rendered.get(post);
       if (!state || state.identity !== author.identity || state.name !== author.name) {
@@ -226,8 +309,8 @@ function scan() {
     clearPost(state);
     rendered.delete(post);
   }
-  for (const handle of locations.keys()) {
-    if (!handles.has(handle)) locations.delete(handle);
+  for (const userId of locations.keys()) {
+    if (!ids.has(userId)) locations.delete(userId);
   }
   if (missing.length) loadLocations(missing).catch(() => {});
 }
@@ -249,42 +332,66 @@ function onScreen(post) {
 async function sendPulse() {
   const id = signedInId();
   if (!id) {
+    if (activeViewer || following.viewerId) {
+      retire();
+      activeViewer = null;
+      syncViewerFollowing(null);
+    }
+    return;
+  }
+  if (location.origin !== "https://x.com") {
     activeViewer = null;
     return;
   }
+  syncViewerFollowing(id);
   const changedViewer = activeViewer !== id;
   if (changedViewer) {
     const key = MUTES_KEY + id;
     ledger = readLedger((await chrome.storage.local.get(key))[key]);
+    if (signedInId() !== id) return;
     activeViewer = id;
+    scheduleScan();
   }
-  const unresolved = new Set();
-  const candidates = new Set();
-  if (settings.enabled && feedPath() && document.visibilityState === "visible") {
+  const unresolved = new Map();
+  const candidates = new Map();
+  const visibleFeed = settings.enabled && feedPath() && document.visibilityState === "visible";
+  if (visibleFeed) {
     if (frame !== undefined) cancelAnimationFrame(frame);
     scan();
     for (const { post, handle } of rendered.values()) {
-      if (!onScreen(post)) continue;
-      const entry = locations.get(handle);
+      const userId = currentUserId(handle);
+      if (!userId || !onScreen(post)) continue;
+      const entry = locations.get(userId);
       if (!freshCountry(entry)) {
-        if (!(skipped.get(handle) > Date.now())) unresolved.add(handle);
+        unresolved.set(userId, handle);
         continue;
       }
-      if (!entry.userId || entry.userId === id || isExempt(settings, handle) ||
-          !matchesPlace(entry.country, settings.picks)) continue;
-      const known = relation(handle, entry.userId, id);
-      if (known?.handle === handle && known.following === false && known.muting === false && settings.muteOnX &&
-          !ledger.undo?.active && !(skipped.get(handle) > Date.now()) &&
-          !ledger.entries.some(row => row.id === entry.userId)) candidates.add(handle);
+      if (userId === id || isExempt(settings, handle) || !matchesPlace(entry.country, settings.picks)) continue;
+      if (settings.muteOnX && !ledger.undo?.active && !followingIds(id)?.has(userId) &&
+          !ledger.entries.some(row => row.id === userId)) candidates.set(userId, handle);
     }
   }
-  const hasWork = Boolean(unresolved.size || candidates.size || ledger.undo?.active);
+  const needsFollowing = visibleFeed && settings.picks.length > 0 &&
+    !followingIds(id, FOLLOWING_REFRESH);
+  const hasWork = Boolean(needsFollowing || unresolved.size || candidates.size || ledger.undo?.active);
   if (!changedViewer && !hasWork && !sentWork) return;
+  const items = map => [...map].map(([userId, handle]) => ({ id: userId, handle }));
   const result = await chrome.runtime.sendMessage({
-    kind: "pulse", viewerId: id, unresolved: [...unresolved], candidates: [...candidates]
+    kind: "pulse", viewerId: id, ready: connected && authorized, unresolved: items(unresolved), candidates: items(candidates)
   });
-  for (const [handle, until] of Object.entries(result?.skip ?? {})) skipped.set(handle, until);
   sentWork = hasWork || result?.ok !== true;
+}
+
+function retire() {
+  if (location.origin === "https://x.com" && globalThis.chrome?.runtime?.id) {
+    chrome.runtime.sendMessage({ kind: "retire" }).catch(() => {});
+  }
+}
+
+function onSessionChange() {
+  const viewerId = signedInId();
+  if (activeViewer && activeViewer !== viewerId) retire();
+  syncViewerFollowing(viewerId);
 }
 
 async function startFeed() {
@@ -292,13 +399,19 @@ async function startFeed() {
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["href"] });
   window.navigation?.addEventListener("currententrychange", scheduleScan);
+  window.addEventListener("pagehide", retire);
+  document.addEventListener("visibilitychange", scheduleScan);
+  globalThis.cookieStore?.addEventListener("change", onSessionChange);
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     let update = false;
     for (const [key, change] of Object.entries(changes)) {
       if (Object.hasOwn(DEFAULT_SETTINGS, key)) settings[key] = change.newValue ?? DEFAULT_SETTINGS[key];
       else if (key === MUTES_KEY + activeViewer) ledger = readLedger(change.newValue);
-      else if (key.startsWith(COUNTRY_KEY) && locations.has(key.slice(COUNTRY_KEY.length))) {
+      else if (key === FOLLOWING_KEY + following.viewerId) {
+        setFollowing(following.viewerId, change.newValue);
+        continue;
+      } else if (key.startsWith(COUNTRY_KEY) && locations.has(key.slice(COUNTRY_KEY.length))) {
         locations.set(key.slice(COUNTRY_KEY.length), change.newValue ?? null);
       } else continue;
       update = true;
@@ -309,6 +422,10 @@ async function startFeed() {
     if (!globalThis.chrome?.runtime?.id) {
       observer.disconnect();
       window.navigation?.removeEventListener("currententrychange", scheduleScan);
+      window.removeEventListener("pagehide", retire);
+      document.removeEventListener("visibilitychange", scheduleScan);
+      globalThis.cookieStore?.removeEventListener("change", onSessionChange);
+      clearTimeout(followingTimer);
       if (frame !== undefined) cancelAnimationFrame(frame);
       api?.close();
       for (const state of rendered.values()) clearPost(state);
