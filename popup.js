@@ -3,8 +3,9 @@ const master = $("[data-master]");
 const body = $("[data-body]");
 const mute = $("[data-mute]");
 const chips = $("[data-chips]");
-const list = $("[data-list]");
 const search = $("[data-search]");
+const quick = $("[data-quick]");
+const regionsBox = $("[data-regions]");
 const handleInput = $("[data-handle-input]");
 const handleError = $("[data-handle-err]");
 const handles = $("[data-handles]");
@@ -15,12 +16,15 @@ const undoYes = $("[data-undo-yes]");
 const undoCancel = $("[data-undo-cancel]");
 const undoResult = $("[data-undo-result]");
 const modeButtons = document.querySelectorAll("[data-mode]");
-const places = [
-  ...Object.keys(REGION_COUNTRIES).map(name => ({ name, group: "Regions" })),
-  ...COUNTRIES.map(name => ({ name, group: "Countries" }))
-];
-const TICK_ICON = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const FEW = 3; // at most this many picks in a region show as single-country chips
+const TICK_ICON = '<svg viewBox="0 0 24 24"><path class="t-check" d="M5 12.5l4.5 4.5L19 7.5"/><path class="t-dash" d="M6 12h12"/></svg>';
 const REMOVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+const CHEVRON_ICON = '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+
+const regionViews = [];
+const openRegions = new Set();
+let searchFlips = new Set();
+let picked = new Set();
 let settings;
 let engine = {};
 let ledger = readLedger();
@@ -35,48 +39,150 @@ function node(tag, className, value) {
   return element;
 }
 
-function renderList() {
-  const query = foldPlace(search.value);
-  const options = document.createDocumentFragment();
-  let group;
-  for (const [index, place] of places.entries()) {
-    if (!foldPlace(place.name).includes(query)) continue;
-    if (group !== place.group) {
-      group = place.group;
-      options.append(node("div", "grp", group));
-    }
-    const label = node("label", "opt");
-    const box = node("input");
-    box.type = "checkbox";
-    box.dataset.pick = index;
-    box.checked = settings.picks.includes(place.name);
-    const tick = node("span", "tick");
-    tick.setAttribute("aria-hidden", "true");
-    tick.innerHTML = TICK_ICON;
-    label.append(node("span", "opt-name", place.name), box, tick);
-    options.append(label);
+function checkbox(country) {
+  const box = node("input", "ck");
+  box.type = "checkbox";
+  if (country) box.dataset.country = country;
+  const tick = node("span", "tick");
+  tick.setAttribute("aria-hidden", "true");
+  tick.innerHTML = TICK_ICON;
+  return [box, tick];
+}
+
+function fade(panel) {
+  panel.classList.toggle("more", panel.scrollTop + panel.clientHeight < panel.scrollHeight - 2);
+}
+
+function buildPicker() {
+  for (const name of QUICK_PICKS) {
+    const label = node("label", "qp");
+    label.dataset.quickPick = name;
+    label.append(...checkbox(name), node("span", "qp-name", name));
+    quick.append(label);
   }
-  list.hidden = !options.childNodes.length;
-  $("[data-noresults]").hidden = !list.hidden;
-  list.replaceChildren(options);
+  REGIONS.forEach((region, index) => {
+    const wrap = node("div", "rg");
+    const head = node("div", "rg-head");
+    const all = node("label", "rg-all");
+    const [box, tick] = checkbox();
+    box.dataset.all = index;
+    box.setAttribute("aria-label", "All of " + region.name);
+    all.append(box, tick);
+    const toggle = node("button", "rg-toggle");
+    toggle.type = "button";
+    toggle.dataset.toggle = index;
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-controls", "rg-panel-" + index);
+    const count = node("span", "rg-count");
+    toggle.append(node("span", "rg-name", region.name), count);
+    toggle.insertAdjacentHTML("beforeend", CHEVRON_ICON);
+    head.append(all, toggle);
+    const panel = node("div", "rg-panel");
+    panel.id = "rg-panel-" + index;
+    panel.hidden = true;
+    for (const country of region.countries) {
+      const row = node("label", "opt");
+      row.dataset.row = country;
+      row.append(...checkbox(country), node("span", "opt-name", country));
+      panel.append(row);
+    }
+    wrap.append(head, panel);
+    regionsBox.append(wrap);
+    panel.addEventListener("scroll", () => fade(panel), { passive: true });
+    regionViews.push({ region, index, wrap, box, toggle, count, panel });
+  });
+}
+
+function pickedIn(region) {
+  return region.countries.filter(country => picked.has(country));
+}
+
+function chip(label, removeKey, removeValue, regionIndex) {
+  const item = node("span", "chip");
+  let name;
+  if (regionIndex !== undefined) {
+    name = node("button", "chip-name", label);
+    name.type = "button";
+    name.dataset.show = regionIndex;
+  } else name = node("span", "chip-name", label);
+  name.title = label;
+  item.append(name);
+  const remove = node("button", "chip-x");
+  remove.type = "button";
+  remove.dataset[removeKey] = removeValue;
+  remove.setAttribute("aria-label", "Remove " + label);
+  remove.innerHTML = REMOVE_ICON;
+  item.append(remove);
+  return item;
 }
 
 function renderChips() {
-  const items = settings.picks.map(place => {
-    const chip = node("span", "chip");
-    const name = node("span", "chip-name", place);
-    name.title = place;
-    const remove = node("button", "chip-x");
-    remove.type = "button";
-    remove.dataset.remove = place;
-    remove.setAttribute("aria-label", "Remove " + place);
-    remove.innerHTML = REMOVE_ICON;
-    chip.append(name, remove);
-    return chip;
-  });
+  const items = [];
+  for (const { region, index } of regionViews) {
+    const some = pickedIn(region);
+    const total = region.countries.length;
+    if (!some.length) continue;
+    if (some.length < total && some.length <= FEW) {
+      for (const country of some) items.push(chip(country, "removeCountry", country));
+      continue;
+    }
+    const item = chip(region.name, "removeRegion", index, index);
+    if (some.length < total) {
+      const left = region.countries.filter(country => !picked.has(country));
+      const count = node("span", "chip-count", some.length + "/" + total);
+      const detail = left.length <= 4
+        ? "All of " + region.name + " except " + left.join(", ")
+        : some.length + " of " + total + " picked in " + region.name;
+      item.firstChild.title = detail;
+      item.firstChild.after(count);
+      item.lastChild.setAttribute("aria-label", "Remove " + region.name + ", " + some.length + " of " + total);
+    }
+    items.push(item);
+  }
   chips.replaceChildren(...items);
   $("[data-chips-empty]").hidden = items.length > 0;
   $("[data-chips-label]").hidden = items.length === 0;
+}
+
+function syncPicker() {
+  for (const box of body.querySelectorAll("[data-country]")) box.checked = picked.has(box.dataset.country);
+  for (const { region, box, count } of regionViews) {
+    const some = pickedIn(region).length;
+    const total = region.countries.length;
+    box.checked = some === total;
+    box.indeterminate = some > 0 && some < total;
+    count.textContent = some === 0 ? String(total) : some === total ? "All " + total : some + " of " + total;
+    count.classList.toggle("on", some > 0);
+  }
+  renderChips();
+}
+
+function applySearch() {
+  const query = foldPlace(search.value.trim());
+  let quickShown = 0;
+  let regionsShown = 0;
+  for (const label of quick.children) {
+    const hit = foldPlace(label.dataset.quickPick).includes(query);
+    label.hidden = !hit;
+    if (hit) quickShown += 1;
+  }
+  for (const { region, wrap, toggle, panel } of regionViews) {
+    const nameHit = foldPlace(region.name).includes(query);
+    const hits = new Set(region.countries.filter(country => foldPlace(country).includes(query)));
+    const narrow = Boolean(query) && !nameHit;
+    let open;
+    if (!query) open = openRegions.has(region.name);
+    else open = (narrow && hits.size > 0) !== searchFlips.has(region.name);
+    wrap.hidden = Boolean(query) && !nameHit && hits.size === 0;
+    if (!wrap.hidden) regionsShown += 1;
+    for (const row of panel.children) row.hidden = narrow && !hits.has(row.dataset.row);
+    panel.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+  }
+  $("[data-quick-wrap]").hidden = quickShown === 0;
+  $("[data-regions-wrap]").hidden = regionsShown === 0;
+  $("[data-noresults]").hidden = quickShown + regionsShown > 0;
+  for (const { panel } of regionViews) fade(panel);
 }
 
 function renderHandles() {
@@ -141,14 +247,21 @@ function renderStatus() {
 
 function renderSetting(key) {
   if (key === "picks") {
-    renderChips();
-    for (const box of list.querySelectorAll("[data-pick]")) box.checked = settings.picks.includes(places[box.dataset.pick].name);
+    picked = expandPicks(settings.picks);
+    syncPicker();
   } else if (key === "neverHide") renderHandles();
   else renderSwitches();
 }
 
 async function saveSetting(key, value) {
   await chrome.storage.local.set({ [key]: value });
+}
+
+function savePicks() {
+  const next = normalizePicks([...picked]);
+  settings.picks = next;
+  syncPicker();
+  saveSetting("picks", next);
 }
 
 function closeConfirm() {
@@ -170,10 +283,17 @@ async function updateStatus() {
 }
 
 async function startPopup() {
+  buildPicker();
   settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const migrated = normalizePicks(settings.picks);
+  if (migrated.length !== settings.picks.length || migrated.some((name, index) => name !== settings.picks[index])) {
+    settings.picks = migrated;
+    saveSetting("picks", migrated).catch(() => {});
+  }
+  picked = new Set(settings.picks);
   renderSwitches();
-  renderList();
-  renderChips();
+  syncPicker();
+  applySearch();
   renderHandles();
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
@@ -189,22 +309,59 @@ async function startPopup() {
   master.addEventListener("change", () => saveSetting("enabled", master.checked));
   mute.addEventListener("change", () => saveSetting("muteOnX", mute.checked));
   for (const button of modeButtons) button.addEventListener("click", () => saveSetting("mode", button.dataset.mode));
-  search.addEventListener("input", renderList);
-  list.addEventListener("change", event => {
+  search.addEventListener("input", () => {
+    searchFlips = new Set();
+    applySearch();
+  });
+  body.addEventListener("change", event => {
     const box = event.target;
-    const place = places[box.dataset.pick]?.name;
-    if (!place) return;
-    const next = settings.picks.filter(name => name !== place);
-    if (box.checked) next.push(place);
-    saveSetting("picks", next);
+    if (box.dataset.country) {
+      if (box.checked) picked.add(box.dataset.country);
+      else picked.delete(box.dataset.country);
+      savePicks();
+    } else if (box.dataset.all !== undefined) {
+      const region = REGIONS[Number(box.dataset.all)];
+      if (!region) return;
+      for (const country of region.countries) {
+        if (box.checked) picked.add(country);
+        else picked.delete(country);
+      }
+      savePicks();
+    }
+  });
+  regionsBox.addEventListener("click", event => {
+    const toggle = event.target.closest("[data-toggle]");
+    if (!toggle) return;
+    const region = REGIONS[Number(toggle.dataset.toggle)];
+    if (!region) return;
+    const set = search.value.trim() ? searchFlips : openRegions;
+    if (set.has(region.name)) set.delete(region.name);
+    else set.add(region.name);
+    applySearch();
   });
   chips.addEventListener("click", event => {
-    const button = event.target.closest("[data-remove]");
-    if (!button) return;
-    saveSetting("picks", settings.picks.filter(name => name !== button.dataset.remove));
-    const box = Array.from(list.querySelectorAll("[data-pick]"))
-      .find(box => places[box.dataset.pick].name === button.dataset.remove);
-    (box ?? search).focus();
+    const show = event.target.closest("[data-show]");
+    if (show) {
+      const view = regionViews[Number(show.dataset.show)];
+      if (!view) return;
+      search.value = "";
+      searchFlips = new Set();
+      openRegions.add(view.region.name);
+      applySearch();
+      view.wrap.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      view.toggle.focus({ preventScroll: true });
+      return;
+    }
+    const remove = event.target.closest(".chip-x");
+    if (!remove) return;
+    if (remove.dataset.removeCountry) {
+      picked.delete(remove.dataset.removeCountry);
+    } else {
+      const region = REGIONS[Number(remove.dataset.removeRegion)];
+      if (region) for (const country of region.countries) picked.delete(country);
+    }
+    savePicks();
+    search.focus({ preventScroll: true });
   });
   $("[data-handle-form]").addEventListener("submit", event => {
     event.preventDefault();
@@ -239,7 +396,13 @@ async function startPopup() {
     const account = viewerId;
     closeConfirm();
     try {
-      const result = await chrome.runtime.sendMessage({ kind: "undo", viewerId: account });
+      await saveSetting("muteOnX", false);
+      let result;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        result = await chrome.runtime.sendMessage({ kind: "undo", viewerId: account });
+        if (!result?.busy) break;
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
       if (result?.busy) undoMessage = "Country Mute is finishing an X request. Try again.";
       else if (result?.count === 0) undoMessage = "There are no recorded mutes to undo.";
       else undoMessage = result?.count ? "" : "Undo could not start. Try again.";

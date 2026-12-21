@@ -384,14 +384,18 @@
     const seq = ++requestSeq;
     const { data, ...result } = await requestX(url, csrf);
     const viewerChanged = viewerId() !== id;
-    finishIdentity(seq, result.ok && !viewerChanged ? data?.data : null);
     const found = data?.data?.user_result_by_screen_name?.result ?? data?.data?.user?.result;
     const user = found?.user ?? found;
+    const resolvedId = accountId(user);
+    const resolvedHandle = accountHandle(user);
+    const unavailable = user?.__typename === "UserUnavailable";
+    finishIdentity(seq, result.ok && !viewerChanged ? data?.data : null);
     const country = user?.about_profile?.account_based_in;
     return { ...result, queryId: query.id, viewerChanged, data: {
       country: typeof country === "string" ? country.trim() : "",
-      id: accountId(user),
-      unavailable: user?.__typename === "UserUnavailable"
+      id: resolvedId,
+      handle: resolvedHandle,
+      unavailable
     } };
   }
 

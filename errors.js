@@ -67,6 +67,12 @@ function pruneEngine(engine, now) {
       changed = true;
     }
   }
+  for (const [key, until] of Object.entries(engine.unavailableHandles ?? {})) {
+    if (!(until > now)) {
+      delete engine.unavailableHandles[key];
+      changed = true;
+    }
+  }
   for (const [queryId, until] of Object.entries(engine.rejectedQueries)) {
     if (!(until > now)) {
       delete engine.rejectedQueries[queryId];
@@ -131,6 +137,7 @@ function settleResult(engine, subject, result, now) {
     return "session";
   }
   if (kind === "target") {
+    if (!USER_ID.test(subject.id ?? "")) return "target";
     const explicit = codes.some(code => TARGET_CODES.has(code));
     if (subject.about && result.queryId && !explicit && (result.status === 400 || result.status === 404)) {
       const pending = engine.rejects[result.queryId] ??= { id: subject.id, times: {} };

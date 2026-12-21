@@ -30,7 +30,16 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
       <input type="search" data-search placeholder="Search countries and regions" aria-label="Search countries and regions" autocomplete="off" spellcheck="false">
     </div>
-    <div class="list" data-list role="group" aria-label="Countries and regions"></div>
+
+    <div data-quick-wrap>
+      <h3 class="sub" id="quick-label">Quick picks</h3>
+      <div class="quick" data-quick role="group" aria-labelledby="quick-label"></div>
+    </div>
+
+    <div data-regions-wrap>
+      <h3 class="sub" id="regions-label">Regions</h3>
+      <div class="regions" data-regions role="group" aria-labelledby="regions-label"></div>
+    </div>
     <p class="hint nores" data-noresults hidden>No country or region matches that search.</p>
   </section>
 

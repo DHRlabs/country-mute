@@ -1,6 +1,6 @@
 # Country Mute for X
 
-Country Mute uses X's **Account based in** value to tag authors and hide or blur posts on the home timeline, in replies, and in search. Pick countries or regions in the popup, then choose Hide or Blur for all picks. Click **Show post** to reveal a blurred post. Country Mute never hides or mutes your own account, an account X says you follow, or a handle on the Never hide list.
+Country Mute uses X's **Account based in** value to tag authors as you scroll and hide or blur posts on the home timeline, in replies, and in search. Pick individual countries from Quick picks or select whole regions and uncheck individual countries in the popup, then choose Hide or Blur for all picks. Click **Show post** to reveal a blurred post. Country Mute never hides or mutes your own account, an account X says you follow, or a handle on the Never hide list.
 
 ## Install in Chrome or Brave
 
@@ -31,7 +31,8 @@ Country Mute has no servers, analytics, or tracking. The X tab reads public X we
 - Muting is decided by a fresh lookup, not by that list. Right before each mute, one X lookup must show the same account, not followed, not muted. Any other answer or error skips the mute.
 - If X applies a mute but the reply is lost, for example when the tab closes, Country Mute does not record it and Undo cannot reverse it. Unmute that account on X.
 - Undo unmutes every account Country Mute recorded. If you muted one of those accounts again by hand after Country Mute did, Undo still unmutes it.
+- Lookups run quickly as you scroll (prioritizing posts on screen) and pause automatically until X's reset time whenever X reports a rate limit. Mutes stay paced at one every 30 seconds and 60 an hour.
 - Lookups and mutes run from x.com tabs only. A twitter.com tab filters from saved locations and sends no requests.
 - Rate limits pause only the affected work until X's reset time. A rejected or locked session stops that account's work with a growing wait. An account that fails three times in 24 hours is skipped for 24 hours, for mutes and Undo alike.
-- X's region labels and the region list are unverified. A country pick matches that country. A region pick also covers its listed countries.
+- X's region labels and the region list are unverified. A picked country matches that country. When every country in a region is picked, X's region-level label also matches.
 - Phone filtering covers matching accounts seen on the web while automatic muting is on.

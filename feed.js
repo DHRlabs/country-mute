@@ -1,4 +1,6 @@
-const PULSE_INTERVAL = 3_000;
+const PULSE_IDLE = 3_000;
+const PULSE_ACTIVE = 1_000;
+const PULSE_CHAIN = 450;
 const POST_SELECTOR = 'article[data-testid="tweet"], [data-testid="UserCell"]';
 const POST_PATH = /^\/(?:([a-z0-9_]{1,15})\/status|i\/web\/status)\/(\d+)\/?$/i;
 const MAX_USERS = 5_000;
@@ -346,49 +348,69 @@ async function sendPulse() {
       activeViewer = null;
       syncViewerFollowing(null);
     }
-    return;
+    return PULSE_IDLE;
   }
   if (location.origin !== "https://x.com") {
     activeViewer = null;
-    return;
+    return PULSE_IDLE;
   }
   syncViewerFollowing(id);
   const changedViewer = activeViewer !== id;
   if (changedViewer) {
     const key = MUTES_KEY + id;
     ledger = readLedger((await chrome.storage.local.get(key))[key]);
-    if (signedInId() !== id) return;
+    if (signedInId() !== id) return PULSE_IDLE;
     activeViewer = id;
     scheduleScan();
   }
-  const unresolved = new Map();
+  const visibleUnresolved = new Map();
+  const offscreenUnresolved = new Map();
+  const queueUnresolved = (visible, handle, userId) => {
+    if (visible) {
+      visibleUnresolved.set(handle, { id: userId, handle });
+      offscreenUnresolved.delete(handle);
+    } else if (!visibleUnresolved.has(handle)) {
+      offscreenUnresolved.set(handle, { id: userId, handle });
+    }
+  };
   const candidates = new Map();
   const visibleFeed = settings.enabled && feedPath() && document.visibilityState === "visible";
   if (visibleFeed) {
     if (frame !== undefined) cancelAnimationFrame(frame);
     scan();
     for (const { post, handle } of rendered.values()) {
+      if (!HANDLE.test(handle)) continue;
+      const visible = onScreen(post);
       const userId = currentUserId(handle);
-      if (!userId || !onScreen(post)) continue;
-      const entry = locations.get(userId);
-      if (!freshCountry(entry)) {
-        unresolved.set(userId, handle);
+      if (!userId) {
+        queueUnresolved(visible, handle, null);
         continue;
       }
-      if (userId === id || isExempt(settings, handle) || !matchesPlace(entry.country, settings.picks)) continue;
+      const entry = locations.get(userId);
+      if (!freshCountry(entry)) {
+        queueUnresolved(visible, handle, userId);
+        continue;
+      }
+      if (!visible || userId === id || isExempt(settings, handle) || !matchesPlace(entry.country, settings.picks)) continue;
       if (settings.muteOnX && !ledger.undo?.active && !followingIds(id)?.has(userId) &&
           !ledger.entries.some(row => row.id === userId)) candidates.set(userId, handle);
     }
   }
+  const unresolved = [...visibleUnresolved.values(), ...offscreenUnresolved.values()];
   const needsFollowing = visibleFeed && settings.picks.length > 0 &&
     !followingIds(id, FOLLOWING_REFRESH);
-  const hasWork = Boolean(needsFollowing || unresolved.size || candidates.size || ledger.undo?.active);
-  if (!changedViewer && !hasWork && !sentWork) return;
-  const items = map => [...map].map(([userId, handle]) => ({ id: userId, handle }));
+  const hasWork = Boolean(needsFollowing || unresolved.length || candidates.size || ledger.undo?.active);
+  if (!changedViewer && !hasWork && !sentWork) return PULSE_IDLE;
+  const candidateItems = [...candidates].map(([userId, handle]) => ({ id: userId, handle }));
   const result = await chrome.runtime.sendMessage({
-    kind: "pulse", viewerId: id, ready: connected && authorized, unresolved: items(unresolved), candidates: items(candidates)
+    kind: "pulse", viewerId: id, ready: connected && authorized, unresolved, candidates: candidateItems
   });
   sentWork = hasWork || result?.ok !== true;
+  if (result?.chain) return PULSE_CHAIN;
+  if (result?.stopped) return PULSE_IDLE;
+  const lookupPending = !result?.held && (result?.ok === true ? result.waiting > 0 : unresolved.length > 0);
+  const pendingWork = Boolean(needsFollowing || candidates.size || ledger.undo?.active || lookupPending);
+  return pendingWork ? PULSE_ACTIVE : PULSE_IDLE;
 }
 
 function onSessionChange() {
@@ -418,19 +440,23 @@ async function startFeed() {
     }
     if (update) scheduleScan();
   });
+  function cleanup() {
+    observer.disconnect();
+    window.navigation?.removeEventListener("currententrychange", scheduleScan);
+    document.removeEventListener("visibilitychange", scheduleScan);
+    globalThis.cookieStore?.removeEventListener("change", onSessionChange);
+    clearTimeout(followingTimer);
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    api?.close();
+    for (const state of rendered.values()) clearPost(state);
+    rendered.clear();
+  }
   function pulse() {
-    if (!globalThis.chrome?.runtime?.id) {
-      observer.disconnect();
-      window.navigation?.removeEventListener("currententrychange", scheduleScan);
-      document.removeEventListener("visibilitychange", scheduleScan);
-      globalThis.cookieStore?.removeEventListener("change", onSessionChange);
-      clearTimeout(followingTimer);
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      api?.close();
-      for (const state of rendered.values()) clearPost(state);
-      return;
-    }
-    sendPulse().catch(() => {}).finally(() => setTimeout(pulse, PULSE_INTERVAL));
+    if (!globalThis.chrome?.runtime?.id) return cleanup();
+    sendPulse().catch(() => PULSE_IDLE).then(delay => {
+      if (!globalThis.chrome?.runtime?.id) return cleanup();
+      setTimeout(pulse, delay ?? PULSE_IDLE);
+    });
   }
   scheduleScan();
   pulse();

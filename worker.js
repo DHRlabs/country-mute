@@ -5,7 +5,7 @@ const WRITE_INTERVAL = 30_000;
 const DISPATCH_WINDOW = 5_000;
 const WRITES_PER_HOUR = 60;
 const CHECKS_PER_HOUR = 60;
-const LOOKUP_INTERVAL = 20_000;
+const LOOKUP_INTERVAL = 400;
 const HEARTBEAT_INTERVAL = 10_000;
 const TAB_WAIT_AGE = 30_000;
 const ORIGIN = "https://x.com";
@@ -32,16 +32,21 @@ const EMPTY_ENGINE = {
   sessions: {},
   strikes: {},
   checked: {},
+  unavailableHandles: {},
   rejects: {},
   rejectedQueries: {}
 };
 let busy = false;
 
 function readEngine(stored, now) {
-  if (stored?.version === ENGINE_VERSION && stored.holds?.lookupRate !== undefined) return stored;
+  if (stored?.version === ENGINE_VERSION && stored.holds?.lookupRate !== undefined && stored.unavailableHandles) return stored;
   const engine = structuredClone(EMPTY_ENGINE);
   if (stored?.version !== 3 && stored?.version !== ENGINE_VERSION) return engine;
-  Object.assign(engine, stored, { version: ENGINE_VERSION, holds: { ...engine.holds, ...stored.holds } });
+  Object.assign(engine, stored, {
+    version: ENGINE_VERSION,
+    holds: { ...engine.holds, ...stored.holds },
+    unavailableHandles: { ...stored.unavailableHandles }
+  });
   if (Array.isArray(stored.rejectedQueries)) {
     engine.rejectedQueries = Object.fromEntries(stored.rejectedQueries.map(id => [id, now + DAY]));
   }
@@ -137,23 +142,39 @@ async function syncFollowing(tab, engine, viewerId, now) {
   });
 }
 
+function unavailableHandle(engine, viewerId, handle, now) {
+  return engine.unavailableHandles[viewerTargetKey(viewerId, "@" + handle.toLowerCase())] > now;
+}
+
 async function lookup(tab, engine, viewerId, item) {
   engine.nextLookupAt = Date.now() + LOOKUP_INTERVAL;
   engine.lastLookupKind = "about";
   await saveEngine(engine);
+  const expectedHandle = item.handle.toLowerCase();
   const result = await xOperation(tab, engine, viewerId, "about", {
     targetId: item.id, handle: item.handle, rejected: Object.keys(engine.rejectedQueries)
-  }, data => data?.unavailable || data?.id === item.id ? null : "target");
-  if (result.kind !== "ok" || result.viewerChanged) return;
+  }, data => {
+    if (data?.unavailable) return null;
+    if (item.id) return data?.id === item.id ? null : "target";
+    return USER_ID.test(data?.id ?? "") && data?.handle === expectedHandle ? null : "target";
+  });
+  if (result.viewerChanged) return result;
+  if (!item.id && result.kind === "target") {
+    engine.unavailableHandles[viewerTargetKey(viewerId, "@" + expectedHandle)] = Date.now() + HOUR;
+    return result;
+  }
+  if (result.kind !== "ok") return result;
   const { id, country, unavailable } = result.data;
   const fetchedAt = Date.now();
   if (unavailable) {
-    await chrome.storage.local.set({ [COUNTRY_KEY + item.id]: { country: "", fetchedAt } });
-    return;
+    if (item.id) await chrome.storage.local.set({ [COUNTRY_KEY + item.id]: { country: "", fetchedAt } });
+    else engine.unavailableHandles[viewerTargetKey(viewerId, "@" + expectedHandle)] = fetchedAt + HOUR;
+    return result;
   }
   if (USER_ID.test(id ?? "")) {
     await chrome.storage.local.set({ [COUNTRY_KEY + id]: { country, fetchedAt } });
   }
+  return result;
 }
 
 function memoSkipped(engine, viewerId, id, now) {
@@ -207,25 +228,25 @@ async function advance(tab, engine, viewerId, state, ledger, followingFresh, { u
   const canFollow = lookupReady && !(engine.holds.following?.until > now);
   if (canWrite && ledger.undo?.active) {
     await undoMute(tab, engine, viewerId, ledger, now);
-    return true;
+    return { action: "undo" };
   }
-  if (!state.enabled) return false;
+  if (!state.enabled) return null;
   const followTurn = engine.lastLookupKind !== "following" || !unresolved.length;
   if (canFollow && followTurn && state.picks.length > 0 && !followingFresh) {
     await syncFollowing(tab, engine, viewerId, now);
-    return true;
+    return { action: "following" };
   }
   const preferLookup = engine.lastLookupKind === "check" && unresolved.length > 0;
   if (!preferLookup && canWrite && canLookup && state.muteOnX && !ledger.undo?.active &&
-      await addMute(tab, engine, viewerId, state, ledger, candidates, now)) return true;
-  if (!canLookup) return false;
+      await addMute(tab, engine, viewerId, state, ledger, candidates, now)) return { action: "mute" };
+  if (!canLookup) return null;
   const pendingIds = new Set(Object.values(engine.rejects).map(row => row.id));
-  const item = unresolved.findLast(row => !pendingIds.has(row.id)) ?? unresolved.at(-1);
+  const item = unresolved.find(row => !row.id || !pendingIds.has(row.id)) ?? unresolved[0];
   if (item) {
-    await lookup(tab, engine, viewerId, item);
-    return true;
+    const result = await lookup(tab, engine, viewerId, item);
+    return { action: "about", item, result };
   }
-  return false;
+  return null;
 }
 
 async function pulse(tab, message) {
@@ -234,7 +255,7 @@ async function pulse(tab, message) {
   const followingKey = FOLLOWING_KEY + viewerId;
   const items = [...unresolved, ...candidates];
   const defaults = { ...DEFAULT_SETTINGS, engine: null, [ledgerKey]: null, [followingKey]: null };
-  for (const { id } of items) defaults[COUNTRY_KEY + id] = null;
+  for (const { id } of items) if (id) defaults[COUNTRY_KEY + id] = null;
   const state = await chrome.storage.local.get(defaults);
   const now = Date.now();
   const engine = readEngine(state.engine, now);
@@ -250,23 +271,44 @@ async function pulse(tab, message) {
     engine.lastPulseAt = now;
     dirty = true;
   }
-  const unknown = state.enabled ? unresolved.filter(({ id }) => !freshCountry(state[COUNTRY_KEY + id], now)) : [];
-  const missing = unknown.filter(({ id }) => !skipped(engine, viewerId, id, now));
-  if (missing.length || engine.waiting) dirty = true;
-  engine.waiting = missing.length;
-  engine.waitingUntil = missing.length ? now + TAB_WAIT_AGE : 0;
+  const missing = state.enabled ? unresolved.filter(({ id, handle }) =>
+    id ? !freshCountry(state[COUNTRY_KEY + id], now) && !skipped(engine, viewerId, id, now)
+      : !unavailableHandle(engine, viewerId, handle, now)
+  ) : [];
+  if (engine.waiting !== missing.length || (missing.length > 0 && engine.waitingUntil - now < TAB_WAIT_AGE / 2)) {
+    engine.waiting = missing.length;
+    engine.waitingUntil = missing.length ? now + TAB_WAIT_AGE : 0;
+    dirty = true;
+  }
   const following = state[followingKey];
   const followingFresh = Array.isArray(following?.ids) && freshFollowing(following, FOLLOWING_REFRESH, now);
+  let outcome = null;
+  let chain = false;
+  let held = false;
+  let stopped = false;
   try {
-    if (ready && await advance(tab, engine, viewerId, state, ledger, followingFresh, { unresolved: missing, candidates }, now)) {
-      dirty = true;
+    if (ready) {
+      outcome = await advance(tab, engine, viewerId, state, ledger, followingFresh, { unresolved: missing, candidates }, now);
+      if (outcome) dirty = true;
+      const afterNow = Date.now();
+      stopped = sessionStopped(engine, viewerId, afterNow);
+      held = stopped || engine.holds.lookup?.until > afterNow || engine.holds.lookupRate?.until > afterNow;
+      if (outcome?.action === "about") {
+        const resolved = outcome.result?.kind === "ok" ||
+          (outcome.item.id ? skipped(engine, viewerId, outcome.item.id, afterNow)
+            : unavailableHandle(engine, viewerId, outcome.item.handle, afterNow));
+        const remaining = resolved ? Math.max(0, missing.length - 1) : missing.length;
+        engine.waiting = remaining;
+        engine.waitingUntil = remaining ? afterNow + TAB_WAIT_AGE : 0;
+        chain = !held && (outcome.result?.kind === "ok" ? remaining > 0 : missing.length > 1);
+      }
     }
   } finally {
     if (entries !== ledger.entries || undo !== ledger.undo) {
       await chrome.storage.local.set({ engine, [ledgerKey]: ledger });
     } else if (dirty) await saveEngine(engine);
   }
-  return { ok: true };
+  return { ok: true, chain, held, stopped, waiting: engine.waiting };
 }
 
 async function startUndo(viewerId) {
@@ -288,15 +330,16 @@ async function startUndo(viewerId) {
   return { count: ledger.entries.length };
 }
 
-function validItems(items) {
-  return Array.isArray(items) && items.every(item => typeof item?.id === "string" && USER_ID.test(item.id) &&
-    typeof item.handle === "string" && HANDLE.test(item.handle));
+function validItems(items, allowNullId = false) {
+  return Array.isArray(items) && items.every(item =>
+    (item?.id === null ? allowNullId : typeof item?.id === "string" && USER_ID.test(item.id)) &&
+    typeof item?.handle === "string" && HANDLE.test(item.handle));
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   const isPulse = sender.tab && sender.frameId === 0 && sender.origin === ORIGIN && message.kind === "pulse" &&
     typeof message.viewerId === "string" && USER_ID.test(message.viewerId) && typeof message.ready === "boolean" &&
-    validItems(message.unresolved) && validItems(message.candidates);
+    validItems(message.unresolved, true) && validItems(message.candidates, false);
   const isUndo = message.kind === "undo" && sender.url === chrome.runtime.getURL("popup.html");
   if (!isPulse && !isUndo) return false;
   if (busy) {

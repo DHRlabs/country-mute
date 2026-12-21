@@ -46,7 +46,7 @@ function muteConsent(settings, id, handle, now = Date.now()) {
   const entry = settings[COUNTRY_KEY + id];
   if (!settings.enabled || !settings.muteOnX || isExempt(settings, handle) ||
       !freshCountry(entry, now) || !matchesPlace(entry.country, settings.picks)) return null;
-  return JSON.stringify([settings.picks, settings.neverHide, entry.country]);
+  return JSON.stringify([normalizePicks(settings.picks), settings.neverHide, entry.country]);
 }
 
 function readLedger(value) {
