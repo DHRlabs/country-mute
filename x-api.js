@@ -6,7 +6,6 @@
   const xhrRequests = new WeakMap();
   const listen = document.addEventListener.bind(document);
   const newId = crypto.randomUUID.bind(crypto);
-  const identityRequests = new Set();
   const handlePattern = /^[a-z0-9_]{1,15}$/i;
   const idPattern = /^\d+$/;
   const cursorPattern = /^-?\d+$/;
@@ -101,12 +100,6 @@
     return typeof name === "string" && handlePattern.test(name) ? name.toLowerCase() : undefined;
   }
 
-  function startIdentity() {
-    const seq = ++requestSeq;
-    identityRequests.add(seq);
-    return seq;
-  }
-
   function finishIdentity(seq, data) {
     const users = new Map();
     const stack = [data];
@@ -118,9 +111,7 @@
       if (userId && handle) users.set(userId, { id: userId, handle });
       for (const child of Object.values(row)) if (child && typeof child === "object") stack.push(child);
     }
-    identityRequests.delete(seq);
-    const oldest = identityRequests.values().next().value ?? requestSeq + 1;
-    port?.postMessage({ seq, oldest, users: [...users.values()] });
+    if (users.size) port?.postMessage({ seq, users: [...users.values()] });
   }
 
   window.fetch = function (input, options) {
@@ -129,7 +120,7 @@
       const request = apiRequest(input instanceof Request ? input.url : input);
       if (request) {
         const header = new Headers(options?.headers ?? (input instanceof Request ? input.headers : undefined)).get("authorization");
-        if (header && request.graphql) seq = startIdentity();
+        if (header && request.graphql) seq = ++requestSeq;
         capture(request, header, options?.body, input);
       }
     } catch {
@@ -138,14 +129,13 @@
     const response = nativeFetch(input, options);
     if (seq) {
       response.then(result => result.ok ? result.clone().json() : null)
-        .then(json => finishIdentity(seq, json?.data), () => finishIdentity(seq));
+        .then(json => finishIdentity(seq, json?.data), () => {});
     }
     return response;
   };
 
   XMLHttpRequest.prototype.open = function (method, url, ...args) {
     const result = xhrOpen.call(this, method, url, ...args);
-    xhrRequests.get(this)?.finish?.();
     xhrRequests.set(this, apiRequest(url));
     return result;
   };
@@ -165,13 +155,8 @@
     if (!request?.authHeader) return xhrSend.apply(this, args);
     if (typeof args[0] === "string") capture(request, request.authHeader, args[0]);
     if (!request.graphql) return xhrSend.apply(this, args);
-    const seq = startIdentity();
-    request.finish = () => {
-      this.removeEventListener("loadend", finish);
-      delete request.finish;
-      finishIdentity(seq);
-    };
-    const finish = () => {
+    const seq = ++requestSeq;
+    this.addEventListener("loadend", () => {
       let data;
       try {
         if (this.status >= 200 && this.status < 300) {
@@ -180,16 +165,9 @@
       } catch {
         // Some X responses have no JSON body.
       }
-      delete request.finish;
       finishIdentity(seq, data);
-    };
-    this.addEventListener("loadend", finish, { once: true });
-    try {
-      return xhrSend.apply(this, args);
-    } catch (error) {
-      request.finish?.();
-      throw error;
-    }
+    }, { once: true });
+    return xhrSend.apply(this, args);
   };
 
   function rateInfo(response) {
@@ -320,7 +298,7 @@
     if (viewerId() !== id || csrf !== cookie("ct0")) return { skip: true };
     const url = new URL(apiBase + "/graphql/" + query.id + "/AboutAccountQuery");
     url.searchParams.set("variables", JSON.stringify({ screenName: handle, ...query.variables }));
-    const seq = startIdentity();
+    const seq = ++requestSeq;
     const { data, ...result } = await requestX(url, csrf);
     const viewerChanged = viewerId() !== id;
     finishIdentity(seq, result.ok && !viewerChanged ? data?.data : null);
@@ -382,7 +360,7 @@
     connection.postMessage({ id, result });
   }
 
-  // Stage writes on the private port so the final handoff can start fetch in the same task.
+  // Stage writes on the port so final approval can start fetch in the same task.
   function prepareWrite(connection, id, request) {
     const remaining = request.deadline - Date.now();
     if (!Number.isFinite(remaining) || remaining < 0) {

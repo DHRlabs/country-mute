@@ -22,22 +22,33 @@ let followingTimer;
 let ledger = readLedger();
 let sentWork = false;
 let frame;
+let discardedThrough = 0;
 
-// Keep invalidated bindings until older requests have finished.
-function learn({ seq, oldest, users: batch }) {
+// Keep invalidated bindings so late replies from older requests cannot restore them.
+function invalidate(key, seq) {
+  invalidated.delete(key);
+  invalidated.set(key, seq);
+  if (invalidated.size > MAX_USERS) {
+    const [oldKey, oldSeq] = invalidated.entries().next().value;
+    invalidated.delete(oldKey);
+    discardedThrough = Math.max(discardedThrough, oldSeq);
+  }
+}
+
+function learn({ seq, users: batch }) {
   for (const { id, handle } of batch) {
     const handleKey = "@" + handle;
     const curHandle = handleToId.get(handle);
     const curId = idToHandle.get(id);
-    if (seq <= (curHandle?.seq ?? invalidated.get(handleKey) ?? 0) ||
-        seq <= (curId?.seq ?? invalidated.get(id) ?? 0)) continue;
+    if (seq <= (curHandle?.seq ?? invalidated.get(handleKey) ?? discardedThrough) ||
+        seq <= (curId?.seq ?? invalidated.get(id) ?? discardedThrough)) continue;
     if (curHandle && curHandle.id !== id && idToHandle.get(curHandle.id)?.handle === handle) {
       idToHandle.delete(curHandle.id);
-      invalidated.set(curHandle.id, seq);
+      invalidate(curHandle.id, seq);
     }
     if (curId && curId.handle !== handle && handleToId.get(curId.handle)?.id === id) {
       handleToId.delete(curId.handle);
-      invalidated.set("@" + curId.handle, seq);
+      invalidate("@" + curId.handle, seq);
     }
     handleToId.delete(handle);
     handleToId.set(handle, { id, seq });
@@ -48,11 +59,10 @@ function learn({ seq, oldest, users: batch }) {
       const [oldHandle, old] = handleToId.entries().next().value;
       handleToId.delete(oldHandle);
       idToHandle.delete(old.id);
-      invalidated.set("@" + oldHandle, old.seq);
-      invalidated.set(old.id, old.seq);
+      invalidate("@" + oldHandle, old.seq);
+      invalidate(old.id, old.seq);
     }
   }
-  for (const [key, retiredAt] of invalidated) if (retiredAt < oldest) invalidated.delete(key);
   if (batch.length) scheduleScan();
 }
 
@@ -333,7 +343,6 @@ async function sendPulse() {
   const id = signedInId();
   if (!id) {
     if (activeViewer || following.viewerId) {
-      retire();
       activeViewer = null;
       syncViewerFollowing(null);
     }
@@ -382,16 +391,8 @@ async function sendPulse() {
   sentWork = hasWork || result?.ok !== true;
 }
 
-function retire() {
-  if (location.origin === "https://x.com" && globalThis.chrome?.runtime?.id) {
-    chrome.runtime.sendMessage({ kind: "retire" }).catch(() => {});
-  }
-}
-
 function onSessionChange() {
-  const viewerId = signedInId();
-  if (activeViewer && activeViewer !== viewerId) retire();
-  syncViewerFollowing(viewerId);
+  syncViewerFollowing(signedInId());
 }
 
 async function startFeed() {
@@ -399,7 +400,6 @@ async function startFeed() {
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["href"] });
   window.navigation?.addEventListener("currententrychange", scheduleScan);
-  window.addEventListener("pagehide", retire);
   document.addEventListener("visibilitychange", scheduleScan);
   globalThis.cookieStore?.addEventListener("change", onSessionChange);
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -422,7 +422,6 @@ async function startFeed() {
     if (!globalThis.chrome?.runtime?.id) {
       observer.disconnect();
       window.navigation?.removeEventListener("currententrychange", scheduleScan);
-      window.removeEventListener("pagehide", retire);
       document.removeEventListener("visibilitychange", scheduleScan);
       globalThis.cookieStore?.removeEventListener("change", onSessionChange);
       clearTimeout(followingTimer);

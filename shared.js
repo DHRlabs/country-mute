@@ -59,7 +59,8 @@ function clock(time) {
 
 // Every hold that applies now, with the work it stops.
 function activeHolds(engine, now) {
-  return [["Lookups", engine.holds?.lookup], ["Mutes", engine.holds?.write],
+  return [["Lookups", engine.holds?.lookupRate], ["Lookups", engine.holds?.lookup],
+    ["Following list", engine.holds?.following], ["Mutes", engine.holds?.write],
     ["Lookups and mutes", engine.sessions?.[engine.viewerId]]].filter(([, hold]) => hold?.until > now);
 }
 

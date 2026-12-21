@@ -29,6 +29,7 @@ Country Mute has no servers, analytics, or tracking. The X tab reads public X we
 - X can change its web API or omit an account's location or identity.
 - Hiding or blurring needs a match with a picked place and the signed-in account's completed following list. Country Mute starts a refresh after 15 minutes when the feed is open. After 30 minutes from the start of the last completed list, posts become visible until a fresh list is ready.
 - Muting is decided by a fresh lookup, not by that list. Right before each mute, one X lookup must show the same account, not followed, not muted. Any other answer or error skips the mute.
+- If X applies a mute but the reply is lost, for example when the tab closes, Country Mute does not record it and Undo cannot reverse it. Unmute that account on X.
 - Undo unmutes every account Country Mute recorded. If you muted one of those accounts again by hand after Country Mute did, Undo still unmutes it.
 - Lookups and mutes run from x.com tabs only. A twitter.com tab filters from saved locations and sends no requests.
 - Rate limits pause only the affected work until X's reset time. A rejected or locked session stops that account's work with a growing wait. An account that fails three times in 24 hours is skipped for 24 hours, for mutes and Undo alike.
