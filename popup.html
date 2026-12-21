@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Country Mute for X</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="places.js" defer></script>
+  <script src="shared.js" defer></script>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>Country Mute <span>for X</span></h1>
+  <label class="sw"><input type="checkbox" role="switch" data-master checked aria-label="Country Mute on or off"><span class="sw-track"></span></label>
+</header>
+<p class="offnote" data-offnote hidden>Country Mute is off. Nothing is hidden or muted.</p>
+
+<main data-body>
+  <section class="sec" data-setting-section>
+    <h2>Countries and regions to filter</h2>
+    <p class="hint" data-chips-empty>Nothing picked yet. Check a country or region below.</p>
+    <p class="hint" data-chips-label hidden>Picked. Choose how to filter posts below.</p>
+    <div class="chips" data-chips></div>
+    <div class="seg filter-mode" role="group" aria-label="How to filter posts" data-filter-mode>
+      <button type="button" data-mode="hide" aria-pressed="true">Hide</button>
+      <button type="button" data-mode="blur" aria-pressed="false">Blur</button>
+    </div>
+    <div class="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+      <input type="search" data-search placeholder="Search countries and regions" aria-label="Search countries and regions" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="list" data-list role="group" aria-label="Countries and regions"></div>
+    <p class="hint nores" data-noresults hidden>No country or region matches that search.</p>
+  </section>
+
+  <section class="sec" data-setting-section>
+    <label class="rowsw">
+      <span><b>Also mute on X (reaches the phone app)</b><small>Mutes slowly, and waits when X asks us to slow down.</small></span>
+      <span class="sw"><input type="checkbox" role="switch" data-mute><span class="sw-track"></span></span>
+    </label>
+  </section>
+
+  <section class="sec">
+    <h2>Status</h2>
+    <dl class="stats">
+      <div><dt>Muted on X</dt><dd data-muted-count>0</dd></div>
+      <div><dt>Lookup queue</dt><dd data-queue-status>0 waiting</dd></div>
+    </dl>
+  </section>
+
+  <section class="sec" data-setting-section>
+    <h2>Never hide</h2>
+    <form class="addrow" data-handle-form novalidate>
+      <div class="search"><span class="at" aria-hidden="true">@</span><input type="text" data-handle-input placeholder="handle" aria-label="Handle to never hide" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <button type="submit" class="btn primary">Add</button>
+    </form>
+    <p class="err" data-handle-err role="alert" hidden></p>
+    <ul class="handles" data-handles></ul>
+    <p class="hint" data-handles-empty>No handles yet. Posts from handles you add here are never hidden.</p>
+  </section>
+
+  <section class="sec">
+    <button type="button" class="btn danger" data-undo>Undo all mutes</button>
+    <p class="hint undo-note" data-undo-result role="status" hidden></p>
+  </section>
+</main>
+
+<div class="scrim" data-confirm hidden>
+  <div class="sheet" role="alertdialog" aria-modal="true" aria-labelledby="undo-title" aria-describedby="undo-text">
+    <h2 id="undo-title">Undo all mutes?</h2>
+    <p id="undo-text">This unmutes every account Country Mute muted on X. It turns off automatic muting and runs slowly, the same way muting does.</p>
+    <button type="button" class="btn danger-fill" data-undo-yes>Undo all mutes</button>
+    <button type="button" class="btn" data-undo-cancel>Cancel</button>
+  </div>
+</div>
+</body>
+</html>

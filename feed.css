@@ -1,0 +1,47 @@
+.country-mute-tag {
+  display: inline-block;
+  max-width: 13em;
+  margin-inline-start: .45em;
+  padding: .1em .45em;
+  overflow: hidden;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: inherit;
+  opacity: .75;
+  font-size: .75em;
+  font-weight: 500;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.country-mute-hidden { display: none !important; }
+
+.country-mute-blurred {
+  filter: blur(12px);
+  pointer-events: none;
+  user-select: none;
+}
+
+.country-mute-reveal-cell { position: relative; }
+
+.country-mute-reveal {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  padding: 1em;
+  border: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, Canvas 45%, transparent);
+  color: CanvasText;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 700;
+}
+
+.country-mute-reveal:focus-visible {
+  outline: 2px solid #1d9bf0;
+  outline-offset: -3px;
+}
