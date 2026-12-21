@@ -9,7 +9,8 @@
   const handlePattern = /^[a-z0-9_]{1,15}$/i;
   const idPattern = /^\d+$/;
   const cursorPattern = /^-?\d+$/;
-  const assetPattern = /^https:\/\/abs\.twimg\.com\/x-web\/x-web\/(?:assets\/)?[\w.~\-]+\.js$/;
+  const xWebAssetPattern = /^https:\/\/abs\.twimg\.com\/x-web\/x-web\/(?:assets\/)?[\w.~\-]+\.js$/;
+  const assetPattern = /^https:\/\/abs\.twimg\.com\/(?:x-web\/x-web\/(?:assets\/)?|responsive-web\/client-web\/)[\w.~\-]+\.js$/;
   const entryPattern = /\/entry-client(?:-[\w.~\-]+)?\.js$/;
   const providerValues = {
     __relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider: true,
@@ -181,10 +182,19 @@
     };
   }
 
+  function validAsset(path, parent) {
+    try {
+      const url = new URL(path, parent);
+      return assetPattern.test(url.href) ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
   // A script fetch that fails throws its own status so the worker can classify it.
   async function scriptText(path, parent, signal) {
-    const url = new URL(path, parent);
-    if (!assetPattern.test(url.href)) throw { queryUnavailable: true };
+    const url = validAsset(path, parent);
+    if (!url) throw { queryUnavailable: true };
     try {
       const response = await nativeFetch(url, { credentials: "omit", redirect: "error", signal });
       const text = await response.text();
@@ -211,34 +221,107 @@
     return { id: match[1], variables };
   }
 
-  // Follows the entry script to the route registry and the lazy About chunk.
-  async function discover() {
+  function findResponsiveBase() {
+    const basePattern = /https:\/\/abs\.twimg\.com\/responsive-web\/client-web\//;
+    for (const url of [
+      ...Array.from(document.scripts, script => script.src),
+      ...performance.getEntriesByType("resource").map(resource => resource.name)
+    ]) {
+      const match = url.match(basePattern);
+      if (match) return match[0];
+    }
+    for (const script of document.scripts) {
+      if (script.src || !script.textContent) continue;
+      const match = script.textContent.match(basePattern);
+      if (match) return match[0];
+    }
+    return null;
+  }
+
+  // Extracts paired name-map, hash-map, and filename suffix from each webpack chunk-URL builder.
+  function parseChunkMaps(text) {
+    const builders = [];
+    const joiner = /\}\)?\[(\w+)\]\s*\|\|\s*\1\s*\)\s*\+\s*["'`]\.["'`]\s*\+\s*\(?\{/g;
+    for (const join of text.matchAll(joiner)) {
+      const nameStart = text.lastIndexOf("{", join.index);
+      if (nameStart < 0) continue;
+      const hashStart = join.index + join[0].length;
+      const hashEnd = text.indexOf("}", hashStart);
+      if (hashEnd < 0) continue;
+      const suffixMatch = text.slice(hashEnd + 1, hashEnd + 48)
+        .match(/^\s*\)?\[(\w+)\]\s*\+\s*["'`]([\w.-]{0,16}\.js)["'`]/);
+      if (!suffixMatch || suffixMatch[1] !== join[1]) continue;
+      builders.push({
+        names: text.slice(nameStart + 1, join.index),
+        hashes: text.slice(hashStart, hashEnd),
+        suffix: suffixMatch[2]
+      });
+    }
+    return builders;
+  }
+
+  // Reads X's inline webpack chunk map for responsive-web/client-web About chunks.
+  async function discoverResponsive(signal, rejectedSet) {
+    const base = findResponsiveBase();
+    if (!base) return null;
+    for (const script of document.scripts) {
+      if (script.src || !script.textContent) continue;
+      for (const { names, hashes, suffix } of parseChunkMaps(script.textContent)) {
+        const candidates = [...names.matchAll(/(?:^|,)(\d+):(["'`])([^"'`,]+)\2/g)]
+          .filter(([, , , name]) => name.includes("AboutAccount") || name.includes("UserAbout"))
+          .sort((a, b) => Number(b[3].includes("AboutAccount")) - Number(a[3].includes("AboutAccount")));
+        if (!candidates.length) continue;
+        const hashMap = new Map(
+          [...hashes.matchAll(/(?:^|,)(\d+):(["'`])([a-f0-9]{6,})\2/g)].map(([, id, , hash]) => [id, hash])
+        );
+        for (const [, chunkId, , chunkName] of candidates) {
+          const hash = hashMap.get(chunkId);
+          if (!hash) continue;
+          const chunkUrl = validAsset(chunkName + "." + hash + suffix, base);
+          if (!chunkUrl) continue;
+          const query = readAboutOperation(await scriptText(chunkUrl.href, base, signal));
+          if (query && !rejectedSet.has(query.id)) return query;
+        }
+      }
+    }
+    return null;
+  }
+
+  // Follows either X's x-web route registry or responsive-web webpack chunk map.
+  async function discover(rejected) {
+    const rejectedSet = new Set(rejected);
+    const signal = AbortSignal.timeout(7_000);
     const entry = [...Array.from(document.scripts, script => script.src),
       ...performance.getEntriesByType("resource").map(resource => resource.name)]
-      .find(url => assetPattern.test(url) && entryPattern.test(url));
-    if (!entry) throw { queryUnavailable: true };
-
-    const signal = AbortSignal.timeout(7_000);
-    const source = await scriptText(entry, location.href, signal);
-    const registry = source.match(/["'`](\.\/assets\/startup-dynamic-[\w.~\-]+\.js)["'`]/)?.[1];
-    if (!registry) throw { queryUnavailable: true };
-    const routes = await scriptText(registry, entry, signal);
-    const route = routes.match(/["'`]\/\$username\/about["'`]/);
-    if (!route) throw { queryUnavailable: true };
-    const imports = [...routes.slice(Math.max(0, route.index - 600), route.index)
-      .matchAll(/\bimport\(\s*["'`](\.\/[\w.~\-]+\.js)["'`]\s*\)/g)].slice(-2).reverse();
-    for (const [, path] of imports) {
-      const query = readAboutOperation(await scriptText(path, new URL(registry, entry), signal));
-      if (query) return query;
+      .find(url => xWebAssetPattern.test(url) && entryPattern.test(url));
+    if (entry) {
+      const source = await scriptText(entry, location.href, signal);
+      const registry = source.match(/["'`](\.\/assets\/startup-dynamic-[\w.~\-]+\.js)["'`]/)?.[1];
+      const registryUrl = registry && validAsset(registry, entry);
+      if (registryUrl) {
+        const routes = await scriptText(registryUrl.href, entry, signal);
+        const route = routes.match(/["'`]\/\$username\/about["'`]/);
+        if (route) {
+          const imports = [...routes.slice(Math.max(0, route.index - 600), route.index)
+            .matchAll(/\bimport\(\s*["'`](\.\/[\w.~\-]+\.js)["'`]\s*\)/g)].slice(-2).reverse();
+          for (const [, path] of imports) {
+            const chunkUrl = validAsset(path, registryUrl);
+            if (!chunkUrl) continue;
+            const query = readAboutOperation(await scriptText(chunkUrl.href, registryUrl, signal));
+            if (query && !rejectedSet.has(query.id)) return query;
+          }
+        }
+      }
     }
+    const responsive = await discoverResponsive(signal, rejectedSet);
+    if (responsive) return responsive;
     throw { queryUnavailable: true };
   }
 
   // The page's own query comes first, then the discovered one; rejected ids are never reused.
   async function queryFor(rejected) {
     for (const query of [observedQuery, foundQuery]) if (query && !rejected.includes(query.id)) return query;
-    foundQuery = await discover();
-    if (rejected.includes(foundQuery.id)) throw { queryUnavailable: true };
+    foundQuery = await discover(rejected);
     return foundQuery;
   }
 
